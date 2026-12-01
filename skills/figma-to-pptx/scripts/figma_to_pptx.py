@@ -3,8 +3,8 @@
 
 Boxes, borders and shadows become PowerPoint shapes, vector icons become freeform shapes, text becomes text
 boxes in the same fonts as Figma (embedded in the file), image fills become pictures, and Figma layers become
-groups. What PowerPoint cannot draw natively (masks, blurs, rotation, blend modes) is placed as a picture of just
-that layer and listed in the report.
+groups. Mirrored icons stay freeform shapes (flipped). What PowerPoint cannot draw natively (masks, blurs,
+rotation, blend modes) is placed as a picture of just that layer and listed in the report.
 
   FIGMA_TOKEN=... uv run --with python-pptx --with pillow --with fonttools python figma_to_pptx.py "<figma url>" -o out.pptx
   python figma_to_pptx.py --self-test        # offline check of the whole pipeline (no token, no network)
@@ -40,6 +40,7 @@ BASE = ((0x20, 0x7E), (0xA0, 0xFF), (0x2000, 0x206F), (0x2190, 0x21FF), (0x2460,
 HANGUL = ((0x1100, 0x11FF), (0x3130, 0x318F), (0xAC00, 0xD7A3))   # whole Hangul so people can type new Korean text
 TOKENS = re.compile(f'[{chr(0xAC00)}-{chr(0xD7A3)}]|[^\\s{chr(0xAC00)}-{chr(0xD7A3)}]+|\\s+')   # Hangul breaks per syllable like Figma
 HAN = re.compile(f'[{chr(0xAC00)}-{chr(0xD7A3)}]')
+BAD_XML = re.compile('[\x00-\x08\x0b-\x1f\ud800-\udfff\ufffe\uffff]')   # XML 1.0 cannot hold these, escaped or not
 CACHE = os.path.expanduser(os.environ.get('FIGMA_PPTX_CACHE', '~/.cache/figma-to-pptx'))
 TOKEN_FILE = os.path.join(os.path.expanduser('~'), '.config', 'figma-to-pptx', 'token')   # lets people save the token without pasting it into a chat
 S, DX, DY = 1.0, 0, 0   # ponytail: per-frame scale/offset as globals; the CLI converts one frame at a time
@@ -133,9 +134,18 @@ def walk(n):
         yield from walk(c)
 
 
+def flip_of(n):
+    """(sx, sy) signs of a layer's own transform when it is axis-aligned: (1, -1) is mirrored top to bottom,
+    (-1, -1) a half turn. None when the layer is turned by another angle or carries no transform."""
+    m = n.get('relativeTransform')
+    if not m or abs(m[0][1]) > 1e-3 or abs(m[1][0]) > 1e-3:
+        return None
+    return (-1 if m[0][0] < 0 else 1, -1 if m[1][1] < 0 else 1)
+
+
 def raster_reason(n):
     """Why this layer must become a picture, or None when PowerPoint can draw it natively."""
-    if abs(n.get('rotation') or 0) > 0.01:
+    if abs(n.get('rotation') or 0) > 0.01 and not (n['type'] in VECTORS and flip_of(n)):   # a mirrored icon reads as a half turn
         return 'rotated'
     if any(c.get('isMask') and c.get('visible', True) for c in n.get('children', [])):
         return 'mask'
@@ -155,19 +165,23 @@ def bucket(weight):
 
 
 def google_sources(family):
-    """Font files of a Google Fonts family from github.com/google/fonts (variable files first)."""
-    slug = re.sub(r'[^a-z0-9]', '', family.lower())
+    """(font files, None) of a Google Fonts family from github.com/google/fonts (variable files first),
+    or ([], why) when the family cannot be had."""
+    slug, why = re.sub(r'[^a-z0-9]', '', family.lower()), 'not on Google Fonts'
     for lic in ('ofl', 'apache', 'ufl'):
         try:
             listing = json.load(urllib.request.urlopen(urllib.request.Request(
                 f'https://api.github.com/repos/google/fonts/contents/{lic}/{slug}', headers={'User-Agent': 'figma-to-pptx'}), timeout=60))
-        except urllib.error.HTTPError:
-            continue
-        files = [f['name'] for f in listing if f['name'].endswith('.ttf') and 'Italic' not in f['name']]
-        files = [f for f in files if '[' in f] or files
-        return [download(f'https://raw.githubusercontent.com/google/fonts/main/{lic}/{slug}/{urllib.parse.quote(f)}',
-                         os.path.join(CACHE, 'src', slug, f)) for f in files]
-    return []
+            files = [f['name'] for f in listing if f['name'].endswith('.ttf') and 'Italic' not in f['name']]
+            files = [f for f in files if '[' in f] or files
+            return [download(f'https://raw.githubusercontent.com/google/fonts/main/{lic}/{slug}/{urllib.parse.quote(f)}',
+                             os.path.join(CACHE, 'src', slug, f)) for f in files], None
+        except urllib.error.HTTPError as e:
+            if e.code != 404:   # 403 is GitHub's hourly limit for anonymous requests
+                why = f'Google Fonts lookup failed with HTTP {e.code}, try again later'
+        except OSError:   # offline, or github.com blocked on this network
+            return [], 'could not reach github.com for Google Fonts'
+    return [], why
 
 
 class Fonts:
@@ -177,14 +191,22 @@ class Fonts:
     def __init__(self, overrides, chars, full):
         self.overrides, self.chars, self.full = overrides, chars, full
         self.sources, self.faces, self.embeds, self.ea = {}, {}, collections.defaultdict(dict), None
+        self.missing, self.slides = {}, collections.Counter()   # family -> why it is not in the file / slides that use it
 
     def source(self, family):
         if family not in self.sources:
-            blobs = [open(p, 'rb').read() for p in self.overrides.get(family, [])] or google_sources(family)
+            blobs, why = [open(p, 'rb').read() for p in self.overrides.get(family, [])], None
+            if not blobs:
+                blobs, why = google_sources(family)
             self.sources[family] = [TTFont(io.BytesIO(b)) for b in blobs]
             if not blobs:
-                report[f'font not found, referenced by name only: {family}'] += 1
+                self.missing[family] = why
         return self.sources[family]
+
+    def notes(self):
+        """One report line per family the file names but does not carry, with how many slides use it."""
+        return [f'font NOT embedded: {fam} ({why}), used on {self.slides[fam]} slide{"" if self.slides[fam] == 1 else "s"}'
+                for fam, why in sorted(self.missing.items())]
 
     def face(self, family, weight):
         w = bucket(weight)
@@ -193,7 +215,7 @@ class Fonts:
         name = family if w in (400, 700) else f'{family} {WEIGHTS[w]}'
         path = self.build(family, w, name)
         measure = ImageFont.truetype(io.BytesIO(open(path, 'rb').read()), 100) if path else None   # bytes: Windows user folders with Korean names
-        if path and self.embeddable(path):
+        if path and self.embeddable(path, family):
             self.embeds[name]['bold' if w == 700 else 'regular'] = path
         self.faces[family, w] = (name, w == 700, measure)
         return self.faces[family, w]
@@ -238,13 +260,13 @@ class Fonts:
         f.save(path)
         return path
 
-    def embeddable(self, path):
+    def embeddable(self, path, family):
         f = TTFont(path)
         if 'glyf' not in f:
-            report['font is OpenType CFF, PowerPoint can only embed TrueType (not embedded): ' + f['name'].getDebugName(1)] += 1
+            self.missing[family] = 'OpenType CFF, PowerPoint can only embed TrueType'
             return False
         if f['OS/2'].fsType & 0x0202:   # restricted license or bitmap-only embedding
-            report['font license forbids embedding (not embedded): ' + f['name'].getDebugName(1)] += 1
+            self.missing[family] = 'its license forbids embedding'
             return False
         return True
 
@@ -375,8 +397,16 @@ def effects(n, alpha):
     return f'<a:effectLst>{out.get("innerShdw", "")}{out.get("outerShdw", "")}</a:effectLst>' if out else ''
 
 
+def clean(s):
+    """Drop the characters XML cannot hold. One control character in a layer name used to stop the whole file."""
+    out = BAD_XML.sub('', s)
+    if out != s:
+        report['names and texts with control characters (removed)'] += 1
+    return out
+
+
 def esc(name):
-    return escape(name[:80], {'"': '&quot;'})
+    return escape(clean(name)[:80], {'"': '&quot;'})
 
 
 class Sheet:
@@ -391,14 +421,15 @@ class Sheet:
             b = g[1] or (x, y, x + w, y + h)
             g[1] = (min(b[0], x), min(b[1], y), max(b[2], x + w), max(b[3], y + h))
 
-    def xfrm(self, x, y, w, h):
-        return f'<a:xfrm><a:off x="{emu(x) + DX}" y="{emu(y) + DY}"/><a:ext cx="{max(1, emu(w))}" cy="{max(1, emu(h))}"/></a:xfrm>'
+    def xfrm(self, x, y, w, h, flip=(1, 1)):
+        mirror = (' flipH="1"' if flip[0] < 0 else '') + (' flipV="1"' if flip[1] < 0 else '')
+        return f'<a:xfrm{mirror}><a:off x="{emu(x) + DX}" y="{emu(y) + DY}"/><a:ext cx="{max(1, emu(w))}" cy="{max(1, emu(h))}"/></a:xfrm>'
 
-    def add(self, name, x, y, w, h, geom, fill=None, line=NOLINE, effect='', text=''):
+    def add(self, name, x, y, w, h, geom, fill=None, line=NOLINE, effect='', text='', flip=(1, 1)):
         self.n += 1
         nv = '<p:cNvSpPr txBox="1"/>' if text else '<p:cNvSpPr/>'
         self.put(parse_xml(f'<p:sp {NS}><p:nvSpPr><p:cNvPr id="{self.n}" name="{esc(name)}"/>{nv}<p:nvPr/></p:nvSpPr>'
-                           f'<p:spPr>{self.xfrm(x, y, w, h)}{geom}{fill_xml(fill, w, h)}{line}{effect}</p:spPr>{text}</p:sp>'), x, y, w, h)
+                           f'<p:spPr>{self.xfrm(x, y, w, h, flip)}{geom}{fill_xml(fill, w, h)}{line}{effect}</p:spPr>{text}</p:sp>'), x, y, w, h)
         report['text boxes' if text else 'shapes'] += 1
 
     def picture(self, name, x, y, w, h, png, geom=None, crop=None):
@@ -410,8 +441,9 @@ class Sheet:
                            f'<p:spPr>{self.xfrm(x, y, w, h)}{geom or prst("rect")}</p:spPr></p:pic>'), x, y, w, h)
         report['pictures'] += 1
 
-    def path(self, name, x, y, d, color):
-        """SVG path in node coordinates -> freeform shape placed at the path's own bounds."""
+    def path(self, name, x, y, d, color, flip=(1, 1), size=(0, 0)):
+        """SVG path in node coordinates -> freeform shape placed at the path's own bounds. A mirrored layer
+        (flip, inside a node of this size) keeps its path and is flipped the PowerPoint way, on the shape."""
         toks, cmds, pts, i = re.findall(r'[MLCQZ]|-?\d*\.?\d+(?:e-?\d+)?', d), [], [], 0
         while i < len(toks):
             c = toks[i]
@@ -427,9 +459,10 @@ class Sheet:
         pt = lambda px, py: f'<a:pt x="{emu(px - x0)}" y="{emu(py - y0)}"/>'
         tag = {'M': 'moveTo', 'L': 'lnTo', 'C': 'cubicBezTo', 'Q': 'quadBezTo'}
         body = ''.join('<a:close/>' if c == 'Z' else f'<a:{tag[c]}>{"".join(pt(*v[j:j + 2]) for j in range(0, len(v), 2))}</a:{tag[c]}>' for c, v in cmds)
-        self.add(name, x + x0, y + y0, w, h,
+        left, top = (size[0] - x0 - w if flip[0] < 0 else x0), (size[1] - y0 - h if flip[1] < 0 else y0)
+        self.add(name, x + left, y + top, w, h,
                  f'<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/>'
-                 f'<a:pathLst><a:path w="{max(1, emu(w))}" h="{max(1, emu(h))}">{body}</a:path></a:pathLst></a:custGeom>', color)
+                 f'<a:pathLst><a:path w="{max(1, emu(w))}" h="{max(1, emu(h))}">{body}</a:path></a:pathLst></a:custGeom>', color, flip=flip)
 
     def open(self, name):
         self.n += 1
@@ -528,7 +561,8 @@ class Text:
                 return max(ws) * k <= w + 1
             return sum(self.lines(p, w - m, k) for p, m in zip(ps, marl)) <= cap
 
-        if st.get('textTruncation') == 'ENDING' and not n.get('characterStyleOverrides') and not fits(paras):
+        hug = st.get('textAutoResize') == 'WIDTH_AND_HEIGHT'   # the box grows with the text, so Figma never cuts it
+        if st.get('textTruncation') == 'ENDING' and not hug and not n.get('characterStyleOverrides') and not fits(paras):
             text, lo, hi = n['characters'].replace(chr(0x2028), '\n'), 0, len(n['characters'])
             while lo < hi:   # longest prefix that still fits with an ellipsis, like Figma's truncation
                 mid = (lo + hi + 1) // 2
@@ -562,13 +596,13 @@ class Text:
                 extra += {'UNDERLINE': ' u="sng"', 'STRIKETHROUGH': ' strike="sngStrike"'}.get(s.get('textDecoration'), '')
                 link = ''
                 if (s.get('hyperlink') or {}).get('type') == 'URL':
-                    link = f'<a:hlinkClick r:id="{sheet.slide.part.relate_to(s["hyperlink"]["url"], RT.HYPERLINK, is_external=True)}"/>'
+                    link = f'<a:hlinkClick r:id="{sheet.slide.part.relate_to(clean(s["hyperlink"]["url"]), RT.HYPERLINK, is_external=True)}"/>'
                 color = solid_of(paint(fills or n.get('fills'), alpha)) or ('solid', '000000', 1)
                 keep = ' xml:space="preserve"' if t != t.strip() else ''
                 runs += (f'<a:r><a:rPr lang="{"ko-KR" if HAN.search(t) else "en-US"}" '
                          f'sz="{max(100, round(s.get("fontSize", 16) * 50 * k * S))}"{extra} dirty="0">{fill_xml(color)}'
                          f'<a:latin typeface="{escape(latin)}"/><a:ea typeface="{escape(ea_name)}"/>{link}</a:rPr>'
-                         f'<a:t{keep}>{escape(re.sub(r"[\x00-\x08\x0b-\x1f]", "", t))}</a:t></a:r>')
+                         f'<a:t{keep}>{escape(clean(t))}</a:t></a:r>')
             out.append(f'<a:p><a:pPr{attrs}>{ppr}</a:pPr>{runs}<a:endParaRPr sz="{max(100, round(st.get("fontSize", 16) * 50 * k * S))}" dirty="0"/></a:p>')
         anchor = {'CENTER': 'ctr', 'BOTTOM': 'b'}.get(st.get('textAlignVertical'), 't')
         body = (f'<p:txBody><a:bodyPr wrap="{"none" if single else "square"}" lIns="0" tIns="0" rIns="0" bIns="0" anchor="{anchor}" rtlCol="0">'
@@ -601,7 +635,7 @@ class Painter:
             crop = tuple(round(v * 100000) for v in (cx, cy, cx, cy))
         sheet.picture(n['name'], x, y, w, h, data, geom, crop)
 
-    def draw(self, sheet, n, clip, alpha=1.0, root=False, depth=0):
+    def draw(self, sheet, n, clip, alpha=1.0, root=False, depth=0, flip=(1, 1)):
         bb = n.get('absoluteBoundingBox')
         if n.get('visible') is False or not bb:
             return
@@ -609,6 +643,9 @@ class Painter:
         if x >= clip[2] or y >= clip[3] or x + w <= clip[0] or y + h <= clip[1]:
             return   # clipped away by a parent (scrolled content and the like)
         alpha *= n.get('opacity', 1)
+        if not root:   # mirroring adds up down the tree: an icon inside a flipped instance is flipped too
+            own = flip_of(n) or (1, 1)
+            flip = (flip[0] * own[0], flip[1] * own[1])
         if n['id'] in self.rasters and not root:
             rb = n.get('absoluteRenderBounds') or bb
             sheet.picture(n['name'], rb['x'] - sheet.ox, rb['y'] - sheet.oy, rb['width'], rb['height'], self.rasters[n['id']])
@@ -623,9 +660,9 @@ class Painter:
         arc = n.get('arcData') or {}
         if n['type'] in VECTORS or (n['type'] == 'ELLIPSE' and (arc.get('innerRadius') or abs(arc.get('endingAngle', 2 * math.pi) - arc.get('startingAngle', 0)) < 6.28)):
             for g in (n.get('fillGeometry') or []) if fill else []:
-                sheet.path(n['name'], x, y, g['path'], fill)
+                sheet.path(n['name'], x, y, g['path'], fill, flip, (w, h))
             for g in (n.get('strokeGeometry') or []) if stroke and sw else []:
-                sheet.path(n['name'] + ' stroke', x, y, g['path'], stroke)
+                sheet.path(n['name'] + ' stroke', x, y, g['path'], stroke, flip, (w, h))
             return
         border = bool(stroke and sw and not sides)
         kids = any(c.get('visible') is not False for c in n.get('children', []))
@@ -648,14 +685,16 @@ class Painter:
                 sheet.add(n['name'], bx, by, bw, bh, geom, None, line, effects(n, alpha))
         inner = (max(clip[0], x), max(clip[1], y), min(clip[2], x + w), min(clip[3], y + h)) if n.get('clipsContent') else clip
         for c in n.get('children', []):
-            self.draw(sheet, c, inner, alpha, depth=depth + 1)
+            self.draw(sheet, c, inner, alpha, depth=depth + 1, flip=flip)
         if border and (kids or root or has_image) and bw > 0 and bh > 0:   # Figma paints frame borders above content
             sheet.add(n['name'] + ' border', bx, by, bw, bh, geom, None, line)
         if stroke and sides:   # one-sided borders (table rules and the like) as thin bars above content
             t, r, b, l = (sides.get(s, 0) for s in SIDES)
             for rx, ry, rw, rh in ((x, y, w, t), (x + w - r, y, r, h), (x, y + h - b, w, b), (x, y, l, h)):
-                if rw > 0 and rh > 0:
-                    sheet.add(n['name'] + ' border', rx, ry, rw, rh, prst('rect'), stroke)
+                cx, cy = max(rx, clip[0]), max(ry, clip[1])   # like the box itself, cut at the parent's clip
+                cw, ch = min(rx + rw, clip[2]) - cx, min(ry + rh, clip[3]) - cy
+                if cw > 0 and ch > 0:
+                    sheet.add(n['name'] + ' border', cx, cy, cw, ch, prst('rect'), stroke)
         if group:
             sheet.close()
 
@@ -665,7 +704,9 @@ class Painter:
 def convert(trees, out, key=None, overrides=None, embed_fonts=True, full=False, depth=3, images=None, rasters=None, link=None):
     global S, DX, DY
     chars, used = collections.defaultdict(set), collections.Counter()
+    slides = collections.Counter()
     for t in trees:
+        here = set()
         for n in walk(t):
             if n['type'] == 'TEXT':
                 for p in paragraphs(n):
@@ -673,7 +714,10 @@ def convert(trees, out, key=None, overrides=None, embed_fonts=True, full=False, 
                         fam = s.get('fontFamily') or 'Inter'
                         chars[fam] |= {ord(c) for c in seg}
                         used[fam] += len(seg)
+                        here.add(fam)
+        slides.update(here)
     fonts = Fonts(overrides or {}, chars, full)
+    fonts.slides = slides
     cjk = [f for f, _ in used.most_common() if any(0xAC00 <= c <= 0xD7A3 or 0x4E00 <= c <= 0x9FFF for c in chars[f]) and (fonts.has(f, 0xAC00) or fonts.has(f, 0x4E00))]
     fonts.ea = cjk[0] if cjk else None
     for fam in list(chars):   # characters a latin-only font cannot show go to the CJK font, so cut them into that one too
@@ -694,9 +738,10 @@ def convert(trees, out, key=None, overrides=None, embed_fonts=True, full=False, 
             slide.background.fill.solid()
             slide.background.fill.fore_color.rgb = RGBColor.from_string(bg[1])
         painter.draw(Sheet(slide, bb['x'], bb['y']), t, (0, 0, bb['width'], bb['height']), root=True)
-        note = t['name'] + (f'\nhttps://www.figma.com/design/{key}/?node-id={t["id"].replace(":", "-")}' if key else '')
+        name = clean(t['name'])
+        note = name + (f'\nhttps://www.figma.com/design/{key}/?node-id={t["id"].replace(":", "-")}' if key else '')
         slide.notes_slide.notes_text_frame.text = note
-        print(f'  {len(prs.slides):3d}  {t["name"]}', flush=True)
+        print(f'  {len(prs.slides):3d}  {name}', flush=True)
     if embed_fonts:
         embed(prs, fonts)
     prs.save(out)
@@ -735,16 +780,20 @@ def run(args):
     print(f'\nsaved {out} ({os.path.getsize(out) / 1e6:.1f} MB)')
     for k, v in sorted(report.items()):
         print(f'  {k}: {v}')
+    for line in fonts.notes():
+        print('  ' + line)
     if fonts.embeds:
         print('  embedded fonts: ' + ', '.join(f'{k} ({"/".join(v)})' for k, v in sorted(fonts.embeds.items())))
 
 
 def self_test():
-    """Offline check: a synthetic frame with a box, a border, an icon, text in a tiny built font and a group."""
+    """Offline check: a synthetic frame with a box, a border, an icon, text in a tiny built font and a group,
+    then the inputs that used to stop or mislead: control characters, mirrored icons, a font that cannot be had
+    and a one-sided border that crosses its parent's clip."""
     import tempfile
     from fontTools.fontBuilder import FontBuilder
     from fontTools.pens.ttGlyphPen import TTGlyphPen
-    global CACHE
+    global CACHE, google_sources
     tmp = tempfile.mkdtemp()
     CACHE = os.path.join(tmp, 'cache')
     fb = FontBuilder(1000, isTTF=True)
@@ -785,6 +834,46 @@ def self_test():
     blob = next(p for p in prs.part.package.iter_parts() if str(p.partname).endswith('.fntdata')).blob
     assert struct.unpack('<L', blob[8:12])[0] == 0x00020001 and struct.unpack('<H', blob[34:36])[0] == 0x504C, 'bad EOT header'
     assert struct.unpack('<L', blob[:4])[0] == len(blob), 'EOT size field'
+
+    ctl = chr(0x1d)   # a control character as found in real layer names; XML cannot hold it
+    icon = lambda i, name, x, **kw: {'id': i, 'name': name, 'type': 'VECTOR', 'absoluteBoundingBox': {'x': x, 'y': 40, 'width': 24, 'height': 12},
+                                     'fills': solid(0, 0, 1), 'fillGeometry': [{'path': 'M0 0L24 0L12 8Z', 'windingRule': 'NONZERO'}], **kw}
+    down, half, tilted = [[1, 0, 0], [0, -1, 0]], [[-1, 0, 0], [0, -1, 0]], [[0.7, -0.7, 0], [0.7, 0.7, 0]]
+    tree = {'id': '2:1', 'name': 'Screen 1' + ctl, 'type': 'FRAME', 'absoluteBoundingBox': {'x': 0, 'y': 0, 'width': 400, 'height': 300},
+            'fills': solid(1, 1, 1), 'clipsContent': True, 'children': [
+                box('2:2', 20, 20, 80, 30, name=ctl + 'Button', fills=solid(0.9, 0.9, 0.9)),
+                {'id': '2:3', 'name': 'Title', 'type': 'TEXT', 'characters': 'A' + ctl + 'A', 'absoluteBoundingBox': {'x': 20, 'y': 60, 'width': 120, 'height': 20},
+                 'style': {'fontFamily': 'Probe', 'fontWeight': 400, 'fontSize': 16, 'lineHeightPx': 20}, 'fills': solid(0, 0, 0)},
+                {'id': '2:4', 'name': 'Cover', 'type': 'TEXT', 'characters': 'A A', 'absoluteBoundingBox': {'x': 20, 'y': 90, 'width': 120, 'height': 20},
+                 'style': {'fontFamily': 'Nowhere Sans', 'fontWeight': 400, 'fontSize': 16, 'lineHeightPx': 20}, 'fills': solid(0, 0, 0)},
+                {'id': '2:13', 'name': 'Code', 'type': 'TEXT', 'characters': 'AAAA', 'absoluteBoundingBox': {'x': 20, 'y': 120, 'width': 30, 'height': 20},
+                 'style': {'fontFamily': 'Probe', 'fontWeight': 400, 'fontSize': 16, 'lineHeightPx': 20, 'textAutoResize': 'WIDTH_AND_HEIGHT',
+                           'textTruncation': 'ENDING', 'maxLines': 1}, 'fills': solid(0, 0, 0)},
+                icon('2:5', 'Plain', 200),
+                icon('2:6', 'Down', 240, relativeTransform=down),
+                icon('2:7', 'Half turn', 280, relativeTransform=half, rotation=math.pi),
+                {'id': '2:8', 'name': 'Flipped instance', 'type': 'INSTANCE', 'relativeTransform': down,
+                 'absoluteBoundingBox': {'x': 320, 'y': 40, 'width': 24, 'height': 12}, 'children': [icon('2:9', 'Inside', 320)]},
+                {'id': '2:10', 'name': 'Row', 'type': 'FRAME', 'absoluteBoundingBox': {'x': 0, 'y': 280, 'width': 400, 'height': 40},
+                 'strokes': solid(0, 0, 0), 'individualStrokeWeights': {'top': 0, 'right': 2, 'bottom': 1, 'left': 0}}]}
+    out = os.path.join(tmp, 'probe2.pptx')
+    report.clear()
+    google_sources = lambda family: ([], 'not on Google Fonts')   # stay offline: this family cannot be had
+    fonts = convert([tree], out, overrides={'Probe': [font]})
+    slide = Presentation(out).slides[0]
+    by = {sh.name: sh for sh in slide.shapes}
+    assert report['names and texts with control characters (removed)'] == 3, report   # frame name, layer name, text
+    assert 'Button' in by and by['Title'].text_frame.text == 'AA' and slide.notes_slide.notes_text_frame.text == 'Screen 1', sorted(by)
+    flips = {k: (by[k]._element.spPr.find(qn('a:xfrm')).get('flipH'), by[k]._element.spPr.find(qn('a:xfrm')).get('flipV')) for k in ('Plain', 'Down', 'Half turn', 'Inside')}
+    assert flips == {'Plain': (None, None), 'Down': (None, '1'), 'Half turn': ('1', '1'), 'Inside': (None, '1')}, flips
+    assert by['Down'].top == by['Plain'].top + by['Plain'].height // 2, 'a mirrored path sits at the other end of its layer'   # 8px path in a 12px layer
+    assert raster_reason(tree['children'][6]) is None, 'a half-turned icon stays a shape'
+    assert raster_reason(icon('2:11', 'Tilted', 0, relativeTransform=tilted, rotation=0.78)) == 'rotated'
+    assert raster_reason(box('2:12', 0, 0, 9, 9, relativeTransform=half, rotation=math.pi)) == 'rotated', 'only vectors are flipped natively'
+    assert fonts.notes() == ['font NOT embedded: Nowhere Sans (not on Google Fonts), used on 1 slide'], fonts.notes()
+    assert by['Code'].text_frame.text == 'AAAA' and not report['text truncated with an ellipsis'], 'text in a box that hugs it is never cut'
+    bars = [sh for sh in slide.shapes if sh.name == 'Row border']
+    assert len(bars) == 1 and bars[0].top + bars[0].height == Emu(300 * PX), 'one-sided borders stop at the clip'   # the bottom rule is outside
     print(f'self-test passed: {dict(report)}')
 
 

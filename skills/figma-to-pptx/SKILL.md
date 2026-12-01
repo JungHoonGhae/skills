@@ -23,7 +23,7 @@ scripts/figma_to_pptx.py <Figma 링크> -o 결과.pptx
 | Figma | PowerPoint |
 |---|---|
 | 프레임·사각형·원 (단색·그러데이션, 둥근 모서리, 테두리, 그림자) | 도형 (둥근 사각형·타원, 선, 그림자·안쪽 그림자) |
-| 벡터·아이콘·불리언 | 자유형 도형 (점 편집 가능) |
+| 벡터·아이콘·불리언 | 자유형 도형 (점 편집 가능). 위아래·좌우로 뒤집힌 아이콘은 뒤집힌 도형으로 |
 | 글자 (굵기·크기·색·줄 간격·글머리표·밑줄·링크·「…」 말줄임) | 글상자. Figma와 같은 글꼴을 파일에 넣음 |
 | 사진 채우기 (FILL·FIT) | 그림 (잘라내기 유지) |
 | 레이어 구조 | 그룹 (기본 3단계), 선택 창 이름 = Figma 레이어 이름 |
@@ -76,11 +76,22 @@ uv run --with python-pptx --with pillow --with fonttools python scripts/figma_to
 1. 링크를 받지 못했으면 변환할 Figma 페이지나 프레임 링크를 묻습니다(Figma에서 페이지 이름 우클릭 → Copy link, 프레임은 선택 후 Copy link to selection). 토큰이 `FIGMA_TOKEN`이나 토큰 파일에 있는지만 확인하고(값은 보지 않음), 없으면 위 「준비」 1번대로 발급·저장을 안내합니다.
 2. 위 명령으로 변환하고 마지막 보고를 읽습니다.
 3. 보고에 아래가 있으면 사용자에게 그대로 알립니다.
-   - `font not found …`: Google Fonts에 없는 글꼴입니다. 글꼴 파일을 `--font`로 주고 다시 돌립니다.
-   - `font is OpenType CFF …`: .otf 글꼴이라 PowerPoint에 넣을 수 없습니다. TrueType(.ttf) 판을 구해 `--font`로 줍니다.
+   - `font NOT embedded: 글꼴 이름 (까닭), used on N slides`: 그 글꼴은 파일에 들어가지 않고 이름만 적혔습니다. 그 글꼴이 없는 PC에서는 N장의 글이 다른 글꼴로 보입니다. 아래 「넣지 못한 글꼴」대로 합니다.
+   - `names and texts with control characters (removed): N`: 레이어 이름이나 글에 PowerPoint 파일에 쓸 수 없는 제어 문자가 있어 그 문자만 빼고 변환했습니다. 할 일은 없습니다.
    - `pictures for layers PowerPoint cannot draw (mask|blur|rotated …)`: 그 레이어만 그림이라 그 부분은 고칠 수 없습니다.
    - `text boxes shrunk slightly …`: PowerPoint와 Figma 줄바꿈 차이로 넘치는 글상자만 최대 20% 줄였습니다.
 4. 가능하면 PowerPoint로 열어 몇 장을 Figma와 비교합니다. 파일 경로, 슬라이드 수, 넣은 글꼴, 보고 항목을 짧게 전합니다.
+
+## 넣지 못한 글꼴
+
+보고의 `font NOT embedded` 줄마다 괄호 안의 까닭을 보고 하나를 고릅니다. 어느 것을 고를지는 사용자에게 묻습니다.
+
+| 까닭 | 할 일 |
+|---|---|
+| `not on Google Fonts` (회사 전용 글꼴, 유료 글꼴) | 글꼴 파일(.ttf)이 있으면 `--font "글꼴 이름=/경로/Regular.ttf,/경로/Bold.ttf"`로 주고 다시 변환합니다. 글꼴 이름은 보고에 나온 그대로 씁니다. 파일이 없으면 그 글꼴이 깔린 PC에서 엽니다(파일에 글꼴 이름이 적혀 있어 깔린 글꼴로 보입니다). 둘 다 어려우면 Figma에서 그 글을 다른 글꼴로 바꿉니다. |
+| `OpenType CFF …` (.otf) | PowerPoint는 TrueType만 넣을 수 있습니다. TrueType(.ttf) 판을 구해 `--font`로 줍니다. |
+| `its license forbids embedding` | 글꼴이 파일에 넣는 것을 막아 두었습니다. 그 글꼴이 깔린 PC에서 엽니다. |
+| `could not reach github.com …`, `Google Fonts lookup failed …` | 글꼴을 받는 길(github.com)이 막혔거나 잠시 제한에 걸렸습니다. 조금 뒤 다시 변환하거나, 글꼴 파일을 `--font`로 줍니다. |
 
 ## 알아 둘 점
 
